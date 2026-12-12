@@ -1,0 +1,670 @@
+<?xml version="1.0" encoding="utf-8"?>
+<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4"><Meta name="ExplicitAutoJoints">true</Meta><Item class="Workspace" referent="RBX3"><Properties><string name="Name">Workspace</string></Properties><Item class="Part" referent="RBX1"><Properties><string name="Name">Baseplate</string><bool name="Anchored">true</bool><CoordinateFrame name="CFrame"><X>0</X><Y>-10</Y><Z>0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame><Vector3 name="size"><X>512</X><Y>20</Y><Z>512</Z></Vector3><Color3uint8 name="Color3uint8">6512482</Color3uint8></Properties></Item><Item class="SpawnLocation" referent="RBX2"><Properties><string name="Name">SpawnLocation</string><bool name="Anchored">true</bool><CoordinateFrame name="CFrame"><X>0</X><Y>0.5</Y><Z>0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame><Vector3 name="size"><X>12</X><Y>1</Y><Z>12</Z></Vector3><Color3uint8 name="Color3uint8">5284095</Color3uint8></Properties></Item></Item><Item class="ReplicatedStorage" referent="RBX6"><Properties><string name="Name">ReplicatedStorage</string></Properties></Item><Item class="ServerScriptService" referent="RBX5"><Properties><string name="Name">ServerScriptService</string></Properties><Item class="Script" referent="RBX4"><Properties><string name="Name">ClickerObbyServer</string><ProtectedString name="Source"><![CDATA[-- CLICKER + OBBY | Server Script (ServerScriptService)
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local DSS = game:GetService("DataStoreService")
+local HttpService = game:GetService("HttpService")
+local TweenService = game:GetService("TweenService")
+local Workspace = game:GetService("Workspace")
+
+------------------------------------------------------------------
+-- SOZLAMALAR
+------------------------------------------------------------------
+local OBBY_REWARD = 250       -- obbini yutganda beriladigan ball
+local MAX_CPS = 25            -- bir sekundda eng ko'p bosish (anti-cheat)
+
+-- Do'kon narsalari (client ham shu ro'yxatni oladi)
+local ITEMS = {
+	{id = "Power", name = "Kuchli bosish", desc = "+1 ball har bosishda", base = 25, growth = 1.5, max = 100},
+	{id = "Auto1", name = "Avto-klikker", desc = "+1 ball har sekundda", base = 100, growth = 1.6, max = 100},
+	{id = "Auto2", name = "Mega avto-klikker", desc = "+10 ball har sekundda", base = 1000, growth = 1.7, max = 100},
+	{id = "Multi", name = "Ball x2 (+1x)", desc = "Barcha ballar ko'payadi", base = 5000, growth = 3, max = 10},
+	{id = "Speed", name = "Tezlik", desc = "+2 yurish tezligi (obbi uchun)", base = 200, growth = 1.5, max = 10},
+}
+local ITEM_BY_ID = {}
+for _, it in ipairs(ITEMS) do ITEM_BY_ID[it.id] = it end
+
+------------------------------------------------------------------
+-- REMOTES
+------------------------------------------------------------------
+local Remotes = Instance.new("Folder")
+Remotes.Name = "Remotes"
+Remotes:SetAttribute("Shop", HttpService:JSONEncode(ITEMS))
+Remotes.Parent = RS
+
+local function newEvent(name)
+	local e = Instance.new("RemoteEvent")
+	e.Name = name
+	e.Parent = Remotes
+	return e
+end
+local ClickEvent = newEvent("Click")
+local BuyEvent = newEvent("Buy")
+local NotifyEvent = newEvent("Notify")
+
+------------------------------------------------------------------
+-- YORDAMCHI FUNKSIYALAR
+------------------------------------------------------------------
+local function level(plr, id)
+	return plr:GetAttribute("L_" .. id) or 0
+end
+
+local function multi(plr)
+	return 1 + level(plr, "Multi")
+end
+
+local function clickValue(plr)
+	return (1 + level(plr, "Power")) * multi(plr)
+end
+
+local function autoRate(plr)
+	return (level(plr, "Auto1") + level(plr, "Auto2") * 10) * multi(plr)
+end
+
+local function itemCost(it, lvl)
+	return math.floor(it.base * it.growth ^ lvl)
+end
+
+local function addPoints(plr, n)
+	local ls = plr:FindFirstChild("leaderstats")
+	if ls and ls:FindFirstChild("Points") then
+		ls.Points.Value += n
+	end
+end
+
+local function applySpeed(plr)
+	local char = plr.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum.WalkSpeed = 16 + 2 * level(plr, "Speed")
+	end
+end
+
+local function notify(plr, text)
+	NotifyEvent:FireClient(plr, text)
+end
+
+------------------------------------------------------------------
+-- SAQLASH (DataStore) - Studio'da API ruxsati yoqilmagan bo'lsa jimgina o'tkazib yuboriladi
+------------------------------------------------------------------
+local store = DSS:GetDataStore("ClickerObbyV1")
+
+local function loadData(plr)
+	local ok, data = pcall(function()
+		return store:GetAsync(tostring(plr.UserId))
+	end)
+	if ok and typeof(data) == "table" then
+		return data
+	end
+	return nil
+end
+
+local function saveData(plr)
+	local ls = plr:FindFirstChild("leaderstats")
+	if not ls then return end
+	local data = {Points = ls.Points.Value, Wins = ls.Wins.Value}
+	for _, it in ipairs(ITEMS) do
+		data["L_" .. it.id] = level(plr, it.id)
+	end
+	pcall(function()
+		store:SetAsync(tostring(plr.UserId), data)
+	end)
+end
+
+------------------------------------------------------------------
+-- O'YINCHI KIRGANDA
+------------------------------------------------------------------
+local lastClick = {}
+
+Players.PlayerAdded:Connect(function(plr)
+	local ls = Instance.new("Folder")
+	ls.Name = "leaderstats"
+	local pts = Instance.new("IntValue")
+	pts.Name = "Points"
+	pts.Parent = ls
+	local wins = Instance.new("IntValue")
+	wins.Name = "Wins"
+	wins.Parent = ls
+	ls.Parent = plr
+
+	for _, it in ipairs(ITEMS) do
+		plr:SetAttribute("L_" .. it.id, 0)
+	end
+
+	local data = loadData(plr)
+	if data then
+		pts.Value = data.Points or 0
+		wins.Value = data.Wins or 0
+		for _, it in ipairs(ITEMS) do
+			plr:SetAttribute("L_" .. it.id, data["L_" .. it.id] or 0)
+		end
+	end
+
+	plr.CharacterAdded:Connect(function(char)
+		char:WaitForChild("Humanoid")
+		applySpeed(plr)
+	end)
+end)
+
+Players.PlayerRemoving:Connect(function(plr)
+	saveData(plr)
+	lastClick[plr] = nil
+end)
+
+game:BindToClose(function()
+	for _, plr in ipairs(Players:GetPlayers()) do
+		saveData(plr)
+	end
+end)
+
+-- Har 60 soniyada avto-saqlash
+task.spawn(function()
+	while true do
+		task.wait(60)
+		for _, plr in ipairs(Players:GetPlayers()) do
+			saveData(plr)
+		end
+	end
+end)
+
+------------------------------------------------------------------
+-- BOSISH VA DO'KON
+------------------------------------------------------------------
+ClickEvent.OnServerEvent:Connect(function(plr)
+	local now = os.clock()
+	if lastClick[plr] and now - lastClick[plr] < 1 / MAX_CPS then
+		return
+	end
+	lastClick[plr] = now
+	addPoints(plr, clickValue(plr))
+end)
+
+BuyEvent.OnServerEvent:Connect(function(plr, id)
+	if typeof(id) ~= "string" then return end
+	local it = ITEM_BY_ID[id]
+	if not it then return end
+
+	local lvl = level(plr, id)
+	if lvl >= it.max then
+		notify(plr, it.name .. " maksimal darajada!")
+		return
+	end
+
+	local cost = itemCost(it, lvl)
+	local ls = plr:FindFirstChild("leaderstats")
+	if not ls or ls.Points.Value < cost then
+		notify(plr, "Ball yetarli emas!")
+		return
+	end
+
+	ls.Points.Value -= cost
+	plr:SetAttribute("L_" .. id, lvl + 1)
+	if id == "Speed" then
+		applySpeed(plr)
+	end
+	notify(plr, it.name .. " sotib olindi!")
+end)
+
+-- Avto-klikker: har sekundda ball beradi
+task.spawn(function()
+	while true do
+		task.wait(1)
+		for _, plr in ipairs(Players:GetPlayers()) do
+			local rate = autoRate(plr)
+			if rate > 0 then
+				addPoints(plr, rate)
+			end
+		end
+	end
+end)
+
+------------------------------------------------------------------
+-- OBBY QURISH
+------------------------------------------------------------------
+local OBBY_X = 1000
+local SPAWN_POS = Vector3.new(0, 6, 0)
+local OBBY_START = Vector3.new(OBBY_X, 13, 0)
+
+local function makePart(name, size, pos, color, material)
+	local p = Instance.new("Part")
+	p.Name = name
+	p.Size = size
+	p.Position = pos
+	p.Anchored = true
+	p.Color = color
+	p.Material = material or Enum.Material.SmoothPlastic
+	p.TopSurface = Enum.SurfaceType.Smooth
+	p.BottomSurface = Enum.SurfaceType.Smooth
+	p.Parent = Workspace
+	return p
+end
+
+local function playerFromHit(hit)
+	local char = hit.Parent
+	if not char then return nil, nil end
+	local plr = Players:GetPlayerFromCharacter(char)
+	return plr, char
+end
+
+local function teleport(char, pos)
+	char:PivotTo(CFrame.new(pos + Vector3.new(0, 3, 0)))
+end
+
+local function respawnAtCheckpoint(plr, char)
+	local cp = plr:GetAttribute("Checkpoint")
+	teleport(char, cp or OBBY_START)
+end
+
+local killCooldown = {}
+local function bindKill(part)
+	part.Touched:Connect(function(hit)
+		local plr, char = playerFromHit(hit)
+		if not plr then return end
+		if killCooldown[plr] and os.clock() - killCooldown[plr] < 0.5 then return end
+		killCooldown[plr] = os.clock()
+		respawnAtCheckpoint(plr, char)
+	end)
+end
+
+-- Portal (spawn joyidan obbiga)
+local portal = makePart("ObbyPortal", Vector3.new(10, 1, 10), Vector3.new(22, 0.5, 0), Color3.fromRGB(0, 170, 255), Enum.Material.Neon)
+local bb = Instance.new("BillboardGui")
+bb.Size = UDim2.new(0, 220, 0, 60)
+bb.StudsOffset = Vector3.new(0, 5, 0)
+bb.AlwaysOnTop = true
+bb.Parent = portal
+local bbText = Instance.new("TextLabel")
+bbText.Size = UDim2.new(1, 0, 1, 0)
+bbText.BackgroundTransparency = 1
+bbText.Text = "OBBY (+" .. OBBY_REWARD .. " ball)"
+bbText.TextScaled = true
+bbText.Font = Enum.Font.GothamBold
+bbText.TextColor3 = Color3.new(1, 1, 1)
+bbText.TextStrokeTransparency = 0
+bbText.Parent = bb
+
+local portalCooldown = {}
+portal.Touched:Connect(function(hit)
+	local plr, char = playerFromHit(hit)
+	if not plr then return end
+	if portalCooldown[plr] and os.clock() - portalCooldown[plr] < 2 then return end
+	portalCooldown[plr] = os.clock()
+	plr:SetAttribute("Checkpoint", OBBY_START)
+	teleport(char, OBBY_START)
+	notify(plr, "Obbiga xush kelibsiz! Oxirigacha yeting!")
+end)
+
+-- Start platforma
+makePart("ObbyStart", Vector3.new(16, 1, 16), Vector3.new(OBBY_X, 10, 0), Color3.fromRGB(80, 200, 120), Enum.Material.Neon)
+
+-- Lava (tushib ketsa checkpointga qaytaradi)
+local lava = makePart("Lava", Vector3.new(400, 2, 140), Vector3.new(OBBY_X + 125, -10, 0), Color3.fromRGB(255, 80, 0), Enum.Material.Neon)
+bindKill(lava)
+
+local STAGES = 24
+for i = 1, STAGES do
+	local x = OBBY_X + 16 + i * 9
+	local color = Color3.fromHSV(i / STAGES, 0.6, 1)
+
+	if i % 5 == 0 then
+		-- Checkpoint
+		local cp = makePart("Checkpoint" .. i, Vector3.new(14, 1, 14), Vector3.new(x, 10, 0), Color3.fromRGB(80, 255, 120), Enum.Material.Neon)
+		cp.Touched:Connect(function(hit)
+			local plr = playerFromHit(hit)
+			if plr then
+				local newCp = Vector3.new(x, 13, 0)
+				if plr:GetAttribute("Checkpoint") ~= newCp then
+					plr:SetAttribute("Checkpoint", newCp)
+					notify(plr, "Checkpoint saqlandi!")
+				end
+			end
+		end)
+	elseif i % 4 == 0 then
+		-- Uzun platforma + suriluvchi qizil g'isht
+		makePart("Long" .. i, Vector3.new(8, 1, 24), Vector3.new(x, 10, 0), color)
+		local killer = makePart("Slider" .. i, Vector3.new(7, 4, 2), Vector3.new(x, 12.5, -9), Color3.fromRGB(255, 0, 0), Enum.Material.Neon)
+		bindKill(killer)
+		TweenService:Create(
+			killer,
+			TweenInfo.new(1.6, Enum.EasingStyle.Linear, Enum.EasingDirection.InOut, -1, true),
+			{Position = Vector3.new(x, 12.5, 9)}
+		):Play()
+	else
+		-- Oddiy sakrash platformasi
+		local z = (i % 2 == 0) and 3 or -3
+		makePart("Jump" .. i, Vector3.new(6, 1, 6), Vector3.new(x, 10, z), color)
+	end
+end
+
+-- G'alaba platformasi
+local winX = OBBY_X + 16 + (STAGES + 1) * 9
+local win = makePart("WinPad", Vector3.new(16, 1, 16), Vector3.new(winX, 10, 0), Color3.fromRGB(255, 215, 0), Enum.Material.Neon)
+local wbb = bb:Clone()
+wbb.Parent = win
+wbb.TextLabel.Text = "G'ALABA!"
+
+local winCooldown = {}
+win.Touched:Connect(function(hit)
+	local plr, char = playerFromHit(hit)
+	if not plr then return end
+	if winCooldown[plr] and os.clock() - winCooldown[plr] < 5 then return end
+	winCooldown[plr] = os.clock()
+
+	local reward = OBBY_REWARD * multi(plr)
+	addPoints(plr, reward)
+	local ls = plr:FindFirstChild("leaderstats")
+	if ls then ls.Wins.Value += 1 end
+	plr:SetAttribute("Checkpoint", OBBY_START)
+	notify(plr, "Obbini yutdingiz! +" .. reward .. " ball")
+	teleport(char, SPAWN_POS)
+end)
+]]></ProtectedString></Properties></Item></Item><Item class="StarterPlayer" referent="RBX9"><Properties><string name="Name">StarterPlayer</string></Properties><Item class="StarterPlayerScripts" referent="RBX8"><Properties><string name="Name">StarterPlayerScripts</string></Properties><Item class="LocalScript" referent="RBX7"><Properties><string name="Name">ClickerClient</string><ProtectedString name="Source"><![CDATA[-- CLICKER + OBBY | LocalScript (StarterPlayerScripts)
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+
+local plr = Players.LocalPlayer
+local Remotes = RS:WaitForChild("Remotes")
+local ClickEvent = Remotes:WaitForChild("Click")
+local BuyEvent = Remotes:WaitForChild("Buy")
+local NotifyEvent = Remotes:WaitForChild("Notify")
+local ITEMS = HttpService:JSONDecode(Remotes:GetAttribute("Shop"))
+
+local leaderstats = plr:WaitForChild("leaderstats")
+local Points = leaderstats:WaitForChild("Points")
+
+------------------------------------------------------------------
+-- Yordamchi
+------------------------------------------------------------------
+local function level(id)
+	return plr:GetAttribute("L_" .. id) or 0
+end
+
+local function clickValue()
+	return (1 + level("Power")) * (1 + level("Multi"))
+end
+
+local function autoRate()
+	return (level("Auto1") + level("Auto2") * 10) * (1 + level("Multi"))
+end
+
+local function itemCost(it, lvl)
+	return math.floor(it.base * it.growth ^ lvl)
+end
+
+local function fmt(n)
+	if n >= 1e12 then return string.format("%.2fT", n / 1e12) end
+	if n >= 1e9 then return string.format("%.2fB", n / 1e9) end
+	if n >= 1e6 then return string.format("%.2fM", n / 1e6) end
+	if n >= 1e4 then return string.format("%.1fK", n / 1e3) end
+	return tostring(n)
+end
+
+local function corner(parent, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r or 10)
+	c.Parent = parent
+	return c
+end
+
+local function label(parent, props)
+	local l = Instance.new("TextLabel")
+	l.BackgroundTransparency = 1
+	l.Font = Enum.Font.GothamBold
+	l.TextColor3 = Color3.new(1, 1, 1)
+	l.TextScaled = true
+	for k, v in pairs(props) do l[k] = v end
+	l.Parent = parent
+	return l
+end
+
+------------------------------------------------------------------
+-- GUI
+------------------------------------------------------------------
+local gui = Instance.new("ScreenGui")
+gui.Name = "ClickerGui"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = plr:WaitForChild("PlayerGui")
+
+-- Butun ekran: istalgan joyga bossa 1 ta (yoki kuchaygan) ball
+local area = Instance.new("TextButton")
+area.Name = "ClickArea"
+area.Size = UDim2.new(1, 0, 1, 0)
+area.BackgroundTransparency = 1
+area.Text = ""
+area.AutoButtonColor = false
+area.ZIndex = 1
+area.Parent = gui
+
+-- Ball paneli
+local panel = Instance.new("Frame")
+panel.Size = UDim2.new(0, 280, 0, 90)
+panel.Position = UDim2.new(0.5, -140, 0, 20)
+panel.BackgroundColor3 = Color3.fromRGB(25, 25, 35)
+panel.BackgroundTransparency = 0.15
+panel.ZIndex = 5
+panel.Active = false
+panel.Parent = gui
+corner(panel, 14)
+
+local pointsLabel = label(panel, {
+	Size = UDim2.new(1, -20, 0, 50),
+	Position = UDim2.new(0, 10, 0, 5),
+	Text = "Ball: 0",
+	TextColor3 = Color3.fromRGB(255, 220, 80),
+	ZIndex = 6,
+})
+local infoLabel = label(panel, {
+	Size = UDim2.new(1, -20, 0, 26),
+	Position = UDim2.new(0, 10, 0, 58),
+	Text = "",
+	Font = Enum.Font.Gotham,
+	TextColor3 = Color3.fromRGB(200, 200, 220),
+	ZIndex = 6,
+})
+
+-- Markazdagi yo'l-yo'riq
+local hint = label(gui, {
+	Size = UDim2.new(0, 360, 0, 40),
+	Position = UDim2.new(0.5, -180, 0.5, -20),
+	Text = "Ekranga bosing!",
+	TextTransparency = 0.4,
+	TextStrokeTransparency = 0.6,
+	ZIndex = 2,
+})
+task.delay(6, function()
+	TweenService:Create(hint, TweenInfo.new(1), {TextTransparency = 1, TextStrokeTransparency = 1}):Play()
+end)
+
+-- Do'kon tugmasi
+local shopBtn = Instance.new("TextButton")
+shopBtn.Size = UDim2.new(0, 130, 0, 50)
+shopBtn.Position = UDim2.new(0, 20, 0.5, -25)
+shopBtn.BackgroundColor3 = Color3.fromRGB(0, 170, 90)
+shopBtn.Text = "DO'KON"
+shopBtn.Font = Enum.Font.GothamBold
+shopBtn.TextScaled = true
+shopBtn.TextColor3 = Color3.new(1, 1, 1)
+shopBtn.ZIndex = 5
+shopBtn.Parent = gui
+corner(shopBtn, 12)
+
+-- Do'kon oynasi
+local shop = Instance.new("Frame")
+shop.Size = UDim2.new(0, 460, 0, 400)
+shop.Position = UDim2.new(0.5, -230, 0.5, -200)
+shop.BackgroundColor3 = Color3.fromRGB(30, 30, 45)
+shop.Visible = false
+shop.ZIndex = 10
+shop.Parent = gui
+corner(shop, 16)
+
+label(shop, {
+	Size = UDim2.new(1, -80, 0, 44),
+	Position = UDim2.new(0, 20, 0, 8),
+	Text = "DO'KON",
+	TextXAlignment = Enum.TextXAlignment.Left,
+	ZIndex = 11,
+})
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.new(0, 40, 0, 40)
+closeBtn.Position = UDim2.new(1, -52, 0, 10)
+closeBtn.BackgroundColor3 = Color3.fromRGB(220, 60, 60)
+closeBtn.Text = "X"
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextScaled = true
+closeBtn.TextColor3 = Color3.new(1, 1, 1)
+closeBtn.ZIndex = 11
+closeBtn.Parent = shop
+corner(closeBtn, 10)
+
+local list = Instance.new("ScrollingFrame")
+list.Size = UDim2.new(1, -24, 1, -70)
+list.Position = UDim2.new(0, 12, 0, 60)
+list.BackgroundTransparency = 1
+list.BorderSizePixel = 0
+list.ScrollBarThickness = 6
+list.CanvasSize = UDim2.new(0, 0, 0, 0)
+list.AutomaticCanvasSize = Enum.AutomaticSize.Y
+list.ZIndex = 11
+list.Parent = shop
+
+local layout = Instance.new("UIListLayout")
+layout.Padding = UDim.new(0, 8)
+layout.Parent = list
+
+local rows = {}
+for i, it in ipairs(ITEMS) do
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, -8, 0, 76)
+	row.BackgroundColor3 = Color3.fromRGB(45, 45, 65)
+	row.LayoutOrder = i
+	row.ZIndex = 12
+	row.Parent = list
+	corner(row, 12)
+
+	local nameL = label(row, {
+		Size = UDim2.new(1, -150, 0, 28),
+		Position = UDim2.new(0, 12, 0, 6),
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ZIndex = 13,
+	})
+	label(row, {
+		Size = UDim2.new(1, -150, 0, 20),
+		Position = UDim2.new(0, 12, 0, 36),
+		Text = it.desc,
+		Font = Enum.Font.Gotham,
+		TextColor3 = Color3.fromRGB(190, 190, 210),
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ZIndex = 13,
+	})
+
+	local buy = Instance.new("TextButton")
+	buy.Size = UDim2.new(0, 124, 0, 56)
+	buy.Position = UDim2.new(1, -134, 0.5, -28)
+	buy.Font = Enum.Font.GothamBold
+	buy.TextScaled = true
+	buy.TextColor3 = Color3.new(1, 1, 1)
+	buy.ZIndex = 13
+	buy.Parent = row
+	corner(buy, 10)
+
+	buy.Activated:Connect(function()
+		BuyEvent:FireServer(it.id)
+	end)
+
+	rows[it.id] = {name = nameL, buy = buy}
+end
+
+local function refreshShop()
+	for _, it in ipairs(ITEMS) do
+		local r = rows[it.id]
+		local lvl = level(it.id)
+		r.name.Text = string.format("%s  (Lv %d/%d)", it.name, lvl, it.max)
+		if lvl >= it.max then
+			r.buy.Text = "MAX"
+			r.buy.BackgroundColor3 = Color3.fromRGB(110, 110, 110)
+		else
+			local cost = itemCost(it, lvl)
+			r.buy.Text = fmt(cost)
+			if Points.Value >= cost then
+				r.buy.BackgroundColor3 = Color3.fromRGB(0, 170, 90)
+			else
+				r.buy.BackgroundColor3 = Color3.fromRGB(170, 60, 60)
+			end
+		end
+	end
+end
+
+local function refreshPanel()
+	pointsLabel.Text = "Ball: " .. fmt(Points.Value)
+	infoLabel.Text = string.format("Bosish: +%s   Avto: +%s/s", fmt(clickValue()), fmt(autoRate()))
+	refreshShop()
+end
+
+Points.Changed:Connect(refreshPanel)
+plr.AttributeChanged:Connect(refreshPanel)
+refreshPanel()
+
+shopBtn.Activated:Connect(function()
+	shop.Visible = not shop.Visible
+end)
+closeBtn.Activated:Connect(function()
+	shop.Visible = false
+end)
+
+------------------------------------------------------------------
+-- Bosish
+------------------------------------------------------------------
+local function floatText(pos)
+	local t = label(gui, {
+		Size = UDim2.new(0, 120, 0, 36),
+		Position = UDim2.new(0, pos.X - 60, 0, pos.Y - 40),
+		Text = "+" .. fmt(clickValue()),
+		TextColor3 = Color3.fromRGB(255, 230, 90),
+		TextStrokeTransparency = 0.3,
+		ZIndex = 3,
+	})
+	TweenService:Create(t, TweenInfo.new(0.7), {
+		Position = UDim2.new(0, pos.X - 60, 0, pos.Y - 110),
+		TextTransparency = 1,
+		TextStrokeTransparency = 1,
+	}):Play()
+	task.delay(0.8, function() t:Destroy() end)
+end
+
+area.Activated:Connect(function()
+	ClickEvent:FireServer()
+	floatText(UserInputService:GetMouseLocation())
+end)
+
+------------------------------------------------------------------
+-- Bildirishnomalar
+------------------------------------------------------------------
+local toast = label(gui, {
+	Size = UDim2.new(0, 420, 0, 40),
+	Position = UDim2.new(0.5, -210, 1, -90),
+	Text = "",
+	BackgroundTransparency = 0.2,
+	BackgroundColor3 = Color3.fromRGB(20, 20, 30),
+	Visible = false,
+	ZIndex = 20,
+})
+corner(toast, 10)
+
+local toastId = 0
+NotifyEvent.OnClientEvent:Connect(function(text)
+	toastId += 1
+	local my = toastId
+	toast.Text = text
+	toast.Visible = true
+	task.delay(3, function()
+		if toastId == my then toast.Visible = false end
+	end)
+end)
+]]></ProtectedString></Properties></Item></Item></Item></roblox>
